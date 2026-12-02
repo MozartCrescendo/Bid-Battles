@@ -2,8 +2,44 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Players = game:GetService("Players")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- Clean up any prior instance so re-executing never stacks loops or listeners
+local globalEnv = (typeof(getgenv) == "function" and getgenv()) or _G
+if globalEnv.BidBattlesHubCleanup then
+	pcall(globalEnv.BidBattlesHubCleanup)
+end
+
+local Session = {
+	Active = true,
+	Connections = {} :: { RBXScriptConnection },
+	LastErrorWarn = 0
+}
+
+local function trackConnection(conn: RBXScriptConnection)
+	table.insert(Session.Connections, conn)
+	return conn
+end
+
+local function warnThrottled(msg: string)
+	local now = os.clock()
+	if now - Session.LastErrorWarn >= 5 then
+		Session.LastErrorWarn = now
+		warn("[Bid Battles Hub] " .. msg)
+	end
+end
+
+globalEnv.BidBattlesHubCleanup = function()
+	Session.Active = false
+	for _, conn in ipairs(Session.Connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(Session.Connections)
+end
 
 local Window = Rayfield:CreateWindow({
 	Name = "Bid Battles | Hub",
@@ -44,7 +80,7 @@ local State = {
 local Runtime = {
 	OutOfBudget = false,
 	WasInBidding = false,
-	ItemShelfBlocklist = {} -- [itemNameLower] = { [tierRank] = true }
+	ItemShelfBlocklist = {} :: { [string]: { [number]: boolean } }
 }
 
 local function isActuallyVisible(guiObj: Instance?): boolean
@@ -77,10 +113,11 @@ local function clickButton(btn: Instance?)
 		return true
 	end
 
+	local inset = GuiService:GetGuiInset()
 	local pos = btn.AbsolutePosition
 	local size = btn.AbsoluteSize
-	local x = pos.X + (size.X / 2)
-	local y = pos.Y + (size.Y / 2) + 36
+	local x = pos.X + (size.X / 2) + inset.X
+	local y = pos.Y + (size.Y / 2) + inset.Y
 	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
 	task.wait(0.03)
 	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
@@ -89,22 +126,58 @@ end
 
 local function isGuiVisible(guiName: string): boolean
 	local gui = PlayerGui:FindFirstChild(guiName)
-	if not gui then return false end
+	if not gui then
+		return false
+	end
 	if gui:IsA("ScreenGui") then
 		return gui.Enabled
 	end
 	return true
 end
 
+local function getCharacterRootPosition(): Vector3?
+	local char = LocalPlayer.Character
+	if not char then
+		return nil
+	end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then
+		return hrp.Position
+	end
+	local pivot = char:GetPivot()
+	return pivot.Position
+end
+
+local function getAdorneeWorldPosition(guiObj: Instance): Vector3?
+	if guiObj:IsA("BillboardGui") and guiObj.Adornee then
+		local adornee = guiObj.Adornee
+		if adornee:IsA("BasePart") then
+			return adornee.Position
+		elseif adornee:IsA("Model") then
+			return adornee:GetPivot().Position
+		end
+	end
+	return nil
+end
+
 -- ==========================================
 -- AUTO AUCTION MODULE (PRESERVED)
 -- ==========================================
 local function watchObjectForBudgetMessage(obj: Instance)
-	if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return end
+	if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then
+		return
+	end
 
 	local function checkText()
-		if not Runtime.WasInBidding then return end
-		if not isActuallyVisible(obj) then return end
+		if not Session.Active then
+			return
+		end
+		if not Runtime.WasInBidding then
+			return
+		end
+		if not isActuallyVisible(obj) then
+			return
+		end
 
 		local lower = string.lower(obj.Text or "")
 		if string.find(lower, "spend more than your auction budget", 1, true) then
@@ -113,20 +186,23 @@ local function watchObjectForBudgetMessage(obj: Instance)
 	end
 
 	checkText()
-	obj:GetPropertyChangedSignal("Text"):Connect(checkText)
-	obj:GetPropertyChangedSignal("Visible"):Connect(checkText)
+	trackConnection(obj:GetPropertyChangedSignal("Text"):Connect(checkText))
+	trackConnection(obj:GetPropertyChangedSignal("Visible"):Connect(checkText))
 end
 
 for _, desc in ipairs(PlayerGui:GetDescendants()) do
 	watchObjectForBudgetMessage(desc)
 end
 
-PlayerGui.DescendantAdded:Connect(function(desc)
+trackConnection(PlayerGui.DescendantAdded:Connect(function(desc)
+	if not Session.Active then
+		return
+	end
 	watchObjectForBudgetMessage(desc)
 	for _, child in ipairs(desc:GetDescendants()) do
 		watchObjectForBudgetMessage(child)
 	end
-end)
+end))
 
 local function joinSelectedAuction()
 	local auctionsGui = PlayerGui:FindFirstChild("Auctions")
@@ -155,7 +231,9 @@ end
 
 local function handleBiddingPhase()
 	local biddingGui = PlayerGui:FindFirstChild("Bidding")
-	if not (biddingGui and biddingGui.Enabled) then return end
+	if not (biddingGui and biddingGui.Enabled) then
+		return
+	end
 
 	local buttons = biddingGui:FindFirstChild("Buttons")
 	local container = buttons and buttons:FindFirstChild("Container")
@@ -193,10 +271,14 @@ local function handleBiddingPhase()
 end
 
 local function handleItemsWonPhase()
-	if not State.AutoClaim then return end
+	if not State.AutoClaim then
+		return
+	end
 
 	local itemsWonGui = PlayerGui:FindFirstChild("ItemsWon")
-	if not (itemsWonGui and itemsWonGui.Enabled) then return end
+	if not (itemsWonGui and itemsWonGui.Enabled) then
+		return
+	end
 
 	local itemsFrame = itemsWonGui:FindFirstChild("ItemsFrame")
 	if itemsFrame and itemsFrame.Visible then
@@ -392,23 +474,37 @@ local function getShelfTierRank(addItemGui: Instance): number
 	return 3
 end
 
-local function getSortedAddItemButtons(): { { button: GuiButton, rank: number } }
+local function getSortedAddItemButtons(): { { button: GuiButton, rank: number, distance: number } }
 	local candidates = {}
+	local charPos = getCharacterRootPosition()
+	local maxReachStuds = 18
 
 	for _, child in ipairs(PlayerGui:GetChildren()) do
 		if child.Name == "AddItem" and isActuallyVisible(child) then
 			local btn = child:FindFirstChild("Button")
 			if btn and btn:IsA("GuiButton") and isActuallyVisible(btn) then
-				table.insert(candidates, {
-					button = btn,
-					rank = State.PrioritizeSmallShelves and getShelfTierRank(child) or 3
-				})
+				local dist = math.huge
+				local worldPos = getAdorneeWorldPosition(child)
+				if charPos and worldPos then
+					dist = (charPos - worldPos).Magnitude
+				end
+
+				if dist <= maxReachStuds then
+					table.insert(candidates, {
+						button = btn,
+						rank = State.PrioritizeSmallShelves and getShelfTierRank(child) or 3,
+						distance = dist
+					})
+				end
 			end
 		end
 	end
 
 	table.sort(candidates, function(a, b)
 		if a.rank == b.rank then
+			if math.abs(a.distance - b.distance) > 0.25 then
+				return a.distance < b.distance
+			end
 			return a.button:GetDebugId() < b.button:GetDebugId()
 		end
 		return a.rank < b.rank
@@ -418,7 +514,9 @@ local function getSortedAddItemButtons(): { { button: GuiButton, rank: number } 
 end
 
 local function parseOfferPercent(rawText: string): number?
-	if not rawText or rawText == "" then return nil end
+	if not rawText or rawText == "" then
+		return nil
+	end
 	local pctStr = string.match(rawText, "([+-]?%d+%.?%d*)%s*%%")
 	if pctStr then
 		return tonumber(pctStr)
@@ -426,12 +524,28 @@ local function parseOfferPercent(rawText: string): number?
 	return nil
 end
 
+local function closeSelectItemModal(selectFrame: Instance?)
+	if not selectFrame then
+		return
+	end
+	for _, desc in ipairs(selectFrame:GetDescendants()) do
+		if desc:IsA("GuiButton") and isActuallyVisible(desc) then
+			local lowerName = string.lower(desc.Name)
+			if lowerName == "close" or lowerName == "closebutton" or lowerName == "exit" or lowerName == "x" then
+				clickButton(desc)
+				task.wait(0.15)
+				return
+			end
+		end
+	end
+end
+
 local function placeItemsOnPodiums()
 	local selectGui = PlayerGui:FindFirstChild("SelectItem")
 	local selectFrame = selectGui and selectGui:FindFirstChild("Frame")
 	local content = selectFrame and selectFrame:FindFirstChild("Content")
 
-	-- If item picker isn't open yet, pick the next smallest-shelf AddItem button
+	-- If item picker isn't open yet, pick the next smallest/nearest AddItem button
 	if not (content and isActuallyVisible(content)) then
 		local buttons = getSortedAddItemButtons()
 		if #buttons > 0 then
@@ -473,12 +587,16 @@ local function placeItemsOnPodiums()
 		end
 	end
 
+	-- No eligible item for this shelf tier; close picker so the loop can move to another shelf
+	closeSelectItemModal(selectFrame)
 	return false
 end
 
 local function handleNpcOffers()
 	local tempOffer = PlayerGui:FindFirstChild("TempOffer")
-	if not tempOffer then return false end
+	if not tempOffer then
+		return false
+	end
 
 	local frame = tempOffer:FindFirstChild("Frame")
 	if not (frame and isActuallyVisible(frame)) then
@@ -600,9 +718,9 @@ SellTab:CreateToggle({
 -- BACKGROUND LOOPS
 -- ==========================================
 task.spawn(function()
-	while true do
+	while Session.Active do
 		if State.AutoAuction then
-			pcall(function()
+			local ok, err = pcall(function()
 				local inItemsWon = isGuiVisible("ItemsWon")
 				local inBidding = isGuiVisible("Bidding")
 
@@ -621,6 +739,9 @@ task.spawn(function()
 					joinSelectedAuction()
 				end
 			end)
+			if not ok then
+				warnThrottled("Auction loop error: " .. tostring(err))
+			end
 		else
 			Runtime.OutOfBudget = false
 			Runtime.WasInBidding = false
@@ -630,22 +751,28 @@ task.spawn(function()
 end)
 
 task.spawn(function()
-	while true do
+	while Session.Active do
 		if State.AutoPlace then
-			pcall(function()
+			local ok, err = pcall(function()
 				placeItemsOnPodiums()
 			end)
+			if not ok then
+				warnThrottled("Auto-place loop error: " .. tostring(err))
+			end
 		end
 		task.wait(State.PlaceDelay)
 	end
 end)
 
 task.spawn(function()
-	while true do
+	while Session.Active do
 		if State.AutoHandleOffers then
-			pcall(function()
+			local ok, err = pcall(function()
 				handleNpcOffers()
 			end)
+			if not ok then
+				warnThrottled("Auto-offer loop error: " .. tostring(err))
+			end
 		end
 		task.wait(State.OfferDelay)
 	end
